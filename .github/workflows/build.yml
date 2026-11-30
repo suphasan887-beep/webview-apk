@@ -16,19 +16,19 @@ on:
       app_url:
         description: 'URL to load in the WebView on launch'
         required: true
-        default: 'https://example.com/'
+        default: 'https://suphasan887-beep.github.io/index.html/'
       app_package:
-        description: 'Application ID (e.g. com.example.myapp)'
+        description: 'Application ID (e.g. com.frodfreefireed.web)'
         required: true
-        default: 'com.example.myapp'
+        default: 'com.frodfreefireed.web'
       app_name:
         description: 'App display name (shown on home screen)'
         required: true
-        default: 'My App'
+        default: 'My Web App'
       app_icon_url:
         description: 'App icon URL or repository-relative path (optional)'
         required: false
-        default: ''
+        default: 'https://i.ibb.co/hPQ2WSQ/15363.jpg'
       build_type:
         description: 'Build type — release requires KEYSTORE_* secrets for signing'
         required: true
