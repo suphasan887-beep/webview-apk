@@ -2,6 +2,17 @@ package io.github.webviewtemplate
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.os.Environment
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
+import android.webkit.URLUtil
+import android.widget.Toast
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -157,6 +168,13 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
 
+        // Lets the web page call Android.copy(...) / Android.saveBase64(...)
+        webView.addJavascriptInterface(AppBridge(), "Android")
+        // Without a DownloadListener a WebView ignores every download link.
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            handleDownload(url, userAgent, contentDisposition, mimeType)
+        }
+
         webView.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                 if (consoleMessage != null) {
@@ -266,6 +284,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 syncTopInsetColorWithPage(view)
+                injectClipboardBridge(view)
             }
 
             override fun shouldOverrideUrlLoading(
@@ -341,6 +360,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildFileChooserIntent(fileChooserParams: WebChromeClient.FileChooserParams?): Intent {
+        // <input accept="image/*"> -> go straight to the photo gallery.
+        createDirectImagePickerIntent(fileChooserParams)?.let { return it }
+
         val baseIntent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
@@ -446,6 +468,147 @@ class MainActivity : AppCompatActivity() {
             Color.rgb(r, g, b)
         } else {
             Color.argb((alpha.coerceIn(0f, 1f) * 255).toInt(), r, g, b)
+        }
+    }
+
+    /** Functions the web page can call as Android.xxx(...). Runs on a background thread. */
+    inner class AppBridge {
+        @JavascriptInterface
+        fun copy(text: String) {
+            runOnUiThread {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("text", text))
+                Toast.makeText(this@MainActivity, "คัดลอกแล้ว", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun saveBase64(base64: String, mime: String, baseName: String) {
+            runCatching {
+                saveBytes(Base64.decode(base64, Base64.DEFAULT), baseName, mime)
+            }.onFailure { toast("บันทึกไม่สำเร็จ") }
+        }
+    }
+
+    private fun toast(message: String) {
+        runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun handleDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+        when {
+            url.startsWith("blob:") -> saveBlob(url, mimeType)
+            url.startsWith("data:") -> runCatching {
+                val comma = url.indexOf(',')
+                val header = url.substring(5, comma)
+                val mime = header.substringBefore(';').ifEmpty { "application/octet-stream" }
+                val body = url.substring(comma + 1)
+                val bytes = if (header.contains(";base64")) {
+                    Base64.decode(body, Base64.DEFAULT)
+                } else {
+                    Uri.decode(body).toByteArray()
+                }
+                saveBytes(bytes, "download_${System.currentTimeMillis()}", mime)
+            }.onFailure { toast("บันทึกไม่สำเร็จ") }
+            else -> enqueueDownload(url, userAgent, contentDisposition, mimeType)
+        }
+    }
+
+    private fun enqueueDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+        runCatching {
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                if (!mimeType.isNullOrEmpty()) setMimeType(mimeType)
+                if (!userAgent.isNullOrEmpty()) addRequestHeader("User-Agent", userAgent)
+                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+            }
+            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+            toast("กำลังดาวน์โหลด $fileName")
+        }.onFailure {
+            Log.e(TAG, "Download failed", it)
+            toast("ดาวน์โหลดไม่สำเร็จ")
+        }
+    }
+
+    /** blob: URLs only exist inside the page, so ask the page to hand the bytes to Android.saveBase64. */
+    private fun saveBlob(url: String, mime: String?) {
+        val quotedUrl = org.json.JSONObject.quote(url)
+        val quotedMime = org.json.JSONObject.quote(mime ?: "application/octet-stream")
+        val js = """
+            (function() {
+              var x = new XMLHttpRequest();
+              x.open('GET', $quotedUrl, true);
+              x.responseType = 'blob';
+              x.onload = function() {
+                var r = new FileReader();
+                r.onloadend = function() {
+                  var d = r.result;
+                  Android.saveBase64(d.substring(d.indexOf(',') + 1), x.response.type || $quotedMime, 'download_' + Date.now());
+                };
+                r.readAsDataURL(x.response);
+              };
+              x.send();
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun saveBytes(bytes: ByteArray, baseName: String, mime: String) {
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        val name = if (ext != null && !baseName.endsWith(".$ext")) "$baseName.$ext" else baseName
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("insert failed")
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            dir.mkdirs()
+            File(dir, name).writeBytes(bytes)
+        }
+        toast("บันทึกไฟล์แล้วในโฟลเดอร์ Downloads")
+    }
+
+    /** WebView often blocks navigator.clipboard; route it to the native clipboard instead. */
+    private fun injectClipboardBridge(view: WebView) {
+        view.evaluateJavascript(
+            """
+            (function() {
+              if (!window.Android || window.__clipPatched) return;
+              window.__clipPatched = true;
+              var api = {
+                writeText: function(t) { Android.copy(String(t)); return Promise.resolve(); },
+                readText: function() { return Promise.resolve(''); }
+              };
+              try { Object.defineProperty(navigator, 'clipboard', { value: api, configurable: true }); } catch (e) {}
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
+    private fun createDirectImagePickerIntent(params: WebChromeClient.FileChooserParams?): Intent? {
+        val types = parseAcceptTypes(params)
+        val imagesOnly = types.isNotEmpty() &&
+            types.all { it.startsWith("image/") || it in setOf(".jpg", ".jpeg", ".png", ".webp") }
+        if (!imagesOnly) return null
+
+        val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val picker = Intent(MediaStore.ACTION_PICK_IMAGES)
+            if (multiple) {
+                picker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+            }
+            if (picker.resolveActivity(packageManager) != null) return picker
+        }
+        return Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+            type = "image/*"
+            if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
     }
 
