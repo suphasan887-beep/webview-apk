@@ -730,7 +730,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** image/* , image/gif ... หรือนามสกุลรูปทุกชนิด (.jpg .png .webp .gif .bmp .heic .avif .svg ...) */
+    // ชนิดไฟล์รูปทุกแบบ เช่น image (ทุกชนิดย่อย) หรือนามสกุลรูป (.jpg .png .webp .gif .bmp .heic .avif .svg ...)
     private fun isImageType(t: String): Boolean =
         t.startsWith("image/") || (t.startsWith(".") && t.substring(1) in IMAGE_EXTENSIONS)
 
