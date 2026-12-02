@@ -47,6 +47,9 @@ import java.util.Date
 import java.util.Locale
 import org.json.JSONArray
 import androidx.core.graphics.toColorInt
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
 @SuppressLint("IntentReset", "QueryPermissionsNeeded")
 class MainActivity : AppCompatActivity() {
@@ -130,6 +133,23 @@ class MainActivity : AppCompatActivity() {
             fileChooserCallback = null
             clearPendingCameraCapture(deleteFile = result.resultCode != RESULT_OK)
         }
+
+    // ===== Overlay (ตัวละครลอยบนหน้าจอ/แอปอื่น) =====
+    private var pendingOverlayJson: String? = null
+    private val overlayPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val json = pendingOverlayJson
+            pendingOverlayJson = null
+            if (Settings.canDrawOverlays(this)) {
+                if (json != null) startOverlay(json)
+            } else {
+                toast("ยังไม่ได้อนุญาต \"แสดงทับแอปอื่น\" ตัวละครจึงยังลงจอไม่ได้")
+                notifyOverlayDenied()
+            }
+        }
+    // Android 13+: ต้องขอสิทธิ์แจ้งเตือน เพราะ foreground service ต้องแสดงการแจ้งเตือน
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -255,29 +275,29 @@ class MainActivity : AppCompatActivity() {
                 if (filePathCallback == null) {
                     return false
                 }
-                Log.d(TAG, "onShowFileChooser called")
+                Log.d(
+                    TAG,
+                    "onShowFileChooser called accept=${fileChooserParams?.acceptTypes?.contentToString()}"
+                )
                 fileChooserCallback?.onReceiveValue(null)
                 clearPendingCameraCapture(deleteFile = true)
                 fileChooserCallback = filePathCallback
 
-                val chooserIntent = runCatching {
-                    buildFileChooserIntent(fileChooserParams)
-                }.getOrElse {
-                    fileChooserCallback?.onReceiveValue(null)
-                    fileChooserCallback = null
-                    clearPendingCameraCapture(deleteFile = true)
-                    return false
+                // ลองเปิดตัวเลือกไฟล์ทีละแบบ ถ้าแบบแรกเปิดไม่ได้ (เช่นเครื่องไม่มีแอปรองรับ) ก็ถอยไปแบบถัดไป
+                for (candidate in buildFileChooserIntents(fileChooserParams)) {
+                    val launched = runCatching {
+                        fileChooserLauncher.launch(candidate)
+                        true
+                    }.getOrElse {
+                        Log.w(TAG, "File chooser candidate failed: ${candidate.action}", it)
+                        false
+                    }
+                    if (launched) return true
                 }
-
-                return runCatching {
-                    fileChooserLauncher.launch(chooserIntent)
-                    true
-                }.getOrElse {
-                    fileChooserCallback?.onReceiveValue(null)
-                    fileChooserCallback = null
-                    clearPendingCameraCapture(deleteFile = true)
-                    false
-                }
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = null
+                clearPendingCameraCapture(deleteFile = true)
+                return false
             }
         }
         webView.webViewClient = object : WebViewClient() {
@@ -326,9 +346,80 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    override fun onResume() {
+        super.onResume()
+        // ผู้ใช้อาจกด "เก็บตัวละคร" จากการแจ้งเตือน หรือเปิดแอปใหม่ขณะที่ตัวละครยังลอยอยู่
+        webView.evaluateJavascript(
+            "window.onOverlayState&&window.onOverlayState(${OverlayService.running})",
+            null
+        )
+    }
+
     override fun onStop() {
         CookieManager.getInstance().flush()
         super.onStop()
+    }
+
+    private fun notifyOverlayDenied() {
+        runOnUiThread {
+            webView.evaluateJavascript("window.onOverlayDenied&&window.onOverlayDenied()", null)
+        }
+    }
+
+    /** หน้าเว็บเรียก Android.setOverlay(json) ตอนกดปล่อย/เก็บตัวละคร หรือเปลี่ยนขนาด */
+    private fun handleSetOverlay(json: String) {
+        val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (!o.optBoolean("show", false)) {
+            if (OverlayService.running) stopService(Intent(this, OverlayService::class.java))
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            // ยังไม่มีสิทธิ์ "แสดงทับแอปอื่น" → พาไปหน้าตั้งค่าของแอปนี้ แล้วค่อยเริ่มต่อเมื่อกลับมา
+            pendingOverlayJson = json
+            toast("กรุณาเปิด \"แสดงทับแอปอื่น\" ให้แอปนี้ แล้วกดย้อนกลับ")
+            runCatching {
+                overlayPermissionLauncher.launch(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                )
+            }.onFailure {
+                Log.e(TAG, "Cannot open overlay permission screen", it)
+                pendingOverlayJson = null
+                notifyOverlayDenied()
+            }
+            return
+        }
+        startOverlay(json)
+    }
+
+    private fun startOverlay(json: String) {
+        val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val page = o.optString("page")
+        val token = o.optString("token")
+        val pageUri = Uri.parse(page)
+        val mainHost = Uri.parse(webView.url ?: "").host
+        // รับเฉพาะหน้าที่อยู่โดเมนเดียวกับหน้าที่กำลังเปิดอยู่ในแอป
+        val valid = token.isNotEmpty() && mainHost != null && pageUri.host == mainHost &&
+            (pageUri.scheme == "https" || pageUri.scheme == "http")
+        if (!valid) {
+            toast("เปิดตัวละครบนหน้าจอไม่สำเร็จ")
+            notifyOverlayDenied()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        runCatching {
+            ContextCompat.startForegroundService(
+                this,
+                OverlayService.startIntent(this, page, token, json)
+            )
+        }.onFailure {
+            Log.e(TAG, "Cannot start overlay service", it)
+            toast("เปิดตัวละครบนหน้าจอไม่สำเร็จ")
+            notifyOverlayDenied()
+        }
     }
 
     /**
@@ -359,55 +450,85 @@ class MainActivity : AppCompatActivity() {
         return packageInfo.requestedPermissions?.contains(permission) == true
     }
 
-    private fun buildFileChooserIntent(fileChooserParams: WebChromeClient.FileChooserParams?): Intent {
-        // <input accept="image/*"> -> go straight to the photo gallery.
-        createDirectImagePickerIntent(fileChooserParams)?.let { return it }
+    /** สร้างตัวเลือกไฟล์เรียงตามลำดับความเหมาะสม ตัวแรกที่เปิดได้จะถูกใช้ */
+    private fun buildFileChooserIntents(params: WebChromeClient.FileChooserParams?): Sequence<Intent> = sequence {
+        val types = parseAcceptTypes(params)
+        val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val imagesOnly = types.isNotEmpty() && types.all { isImageType(it) }
 
-        val baseIntent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+        if (imagesOnly) {
+            val mimes = types.mapNotNull { mimeOf(it) }.distinct()
+            val anyImage = mimes.isEmpty() || mimes.all { it == "image/*" }
+            // 1) Photo Picker (Android 13+) — รูปอย่างเดียว ไม่เอาวิดีโอ
+            //    (svg/ico/tiff ไม่อยู่ในแกลเลอรี จึงข้ามไปใช้ตัวเลือกไฟล์แทน)
+            val notInGallery = types.any { it.contains("svg") || it.contains("ico") || it.contains("tif") }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notInGallery) {
+                yield(Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    if (multiple) putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+                })
+            }
+            // 2) ตัวเลือกไฟล์ของระบบ จำกัดเฉพาะรูป (เปิดได้ทุกเครื่อง ไม่พึ่งแอปแกลเลอรี)
+            yield(Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                if (anyImage) {
+                    type = "image/*"
+                } else {
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, mimes.toTypedArray())
+                }
+                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            })
+            // 3) แกลเลอรีแบบเก่า
+            yield(Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                type = "image/*"
+                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            })
+        } else {
+            val baseIntent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            val supportsImage = types.isEmpty() || types.any { it == "*/*" || isImageType(it) }
+            val extraIntents = mutableListOf<Intent>()
+            if (supportsImage) {
+                createGalleryIntent()?.let { extraIntents += it }
+                createCameraCaptureIntent()?.let { extraIntents += it }
+            }
+            yield(Intent(Intent.ACTION_CHOOSER).apply {
+                putExtra(Intent.EXTRA_INTENT, baseIntent)
+                putExtra(Intent.EXTRA_TITLE, "Select source")
+                if (extraIntents.isNotEmpty()) {
+                    putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toTypedArray())
+                }
+            })
+        }
+        // ทางสุดท้าย: เลือกไฟล์อะไรก็ได้
+        yield(Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
-        }
-
-        val acceptTypes = parseAcceptTypes(fileChooserParams)
-        val supportsImage = acceptTypes.isEmpty() ||
-            acceptTypes.any { acceptType ->
-                acceptType == "*/*" || acceptType.startsWith("image/") || acceptType == ".jpg" ||
-                    acceptType == ".jpeg" || acceptType == ".png" || acceptType == ".webp"
-            }
-
-        val extraIntents = mutableListOf<Intent>()
-        if (supportsImage) {
-            createGalleryIntent()?.let { extraIntents += it }
-            createCameraCaptureIntent()?.let { extraIntents += it }
-        }
-
-        return Intent(Intent.ACTION_CHOOSER).apply {
-            putExtra(Intent.EXTRA_INTENT, baseIntent)
-            putExtra(Intent.EXTRA_TITLE, "Select source")
-            if (extraIntents.isNotEmpty()) {
-                putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toTypedArray())
-            }
-        }
+            if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        })
     }
 
-    private fun createGalleryIntent(): Intent? {
-        val galleryIntent = Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
-            type = "image/*"
-        }
-        return if (galleryIntent.resolveActivity(packageManager) != null) galleryIntent else null
-    }
+    // ไม่ใช้ resolveActivity ตรวจก่อน เพราะ Android 11+ มักตอบ null แม้มีแอปรองรับ (package visibility)
+    private fun createGalleryIntent(): Intent? =
+        Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply { type = "image/*" }
 
     private fun createCameraCaptureIntent(): Intent? {
-        val captureIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-        if (captureIntent.resolveActivity(packageManager) == null) {
+        // ถ้าแอปประกาศสิทธิ์ CAMERA ไว้แต่ผู้ใช้ยังไม่อนุญาต การเปิดกล้องจะ SecurityException จึงข้ามตัวเลือกกล้อง
+        if (isCameraDeclared() &&
+            checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+        ) {
             return null
         }
-
+        val captureIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
         val photoDir = File(cacheDir, "captured").apply { mkdirs() }
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val photoFile = File(photoDir, "IMG_${timestamp}.jpg")
         val authority = "${packageName}.fileprovider"
-        val photoUri = FileProvider.getUriForFile(this, authority, photoFile)
+        val photoUri = runCatching { FileProvider.getUriForFile(this, authority, photoFile) }
+            .getOrNull() ?: return null
 
         pendingCameraCaptureFile = photoFile
         pendingCameraCaptureUri = photoUri
@@ -416,6 +537,12 @@ class MainActivity : AppCompatActivity() {
         captureIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         return captureIntent
     }
+
+    @Suppress("DEPRECATION")
+    private fun isCameraDeclared(): Boolean = runCatching {
+        packageManager.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+            .requestedPermissions?.contains(Manifest.permission.CAMERA) == true
+    }.getOrDefault(false)
 
     private fun parseAcceptTypes(fileChooserParams: WebChromeClient.FileChooserParams?): List<String> {
         return fileChooserParams
@@ -481,6 +608,17 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this@MainActivity, "คัดลอกแล้ว", Toast.LENGTH_SHORT).show()
             }
         }
+
+        @JavascriptInterface
+        fun setOverlay(json: String) {
+            runOnUiThread { handleSetOverlay(json) }
+        }
+
+        @JavascriptInterface
+        fun isOverlayOn(): Boolean = OverlayService.running
+
+        @JavascriptInterface
+        fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(this@MainActivity)
 
         @JavascriptInterface
         fun saveBase64(base64: String, mime: String, baseName: String) {
@@ -592,28 +730,28 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun createDirectImagePickerIntent(params: WebChromeClient.FileChooserParams?): Intent? {
-        val types = parseAcceptTypes(params)
-        val imagesOnly = types.isNotEmpty() &&
-            types.all { it.startsWith("image/") || it in setOf(".jpg", ".jpeg", ".png", ".webp") }
-        if (!imagesOnly) return null
+    /** image/* , image/gif ... หรือนามสกุลรูปทุกชนิด (.jpg .png .webp .gif .bmp .heic .avif .svg ...) */
+    private fun isImageType(t: String): Boolean =
+        t.startsWith("image/") || (t.startsWith(".") && t.substring(1) in IMAGE_EXTENSIONS)
 
-        val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val picker = Intent(MediaStore.ACTION_PICK_IMAGES)
-            if (multiple) {
-                picker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
-            }
-            if (picker.resolveActivity(packageManager) != null) return picker
+    private fun mimeOf(t: String): String? = when {
+        t.contains('/') -> t
+        t.startsWith(".") -> when (val e = t.substring(1)) {
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            "jfif", "jpe" -> "image/jpeg"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(e)
         }
-        return Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
-            type = "image/*"
-            if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        }
+        else -> null
     }
 
     companion object {
         private const val TAG = "WebViewTemplate"
+        private val IMAGE_EXTENSIONS = setOf(
+            "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp",
+            "heic", "heif", "avif", "svg", "tif", "tiff", "ico"
+        )
         private const val HOME_URL = BuildConfig.HOME_URL
         private const val PAGE_BACKGROUND_JS = """
             (() => {
