@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.media.MediaScannerConnection
 import android.os.Message
+import android.provider.OpenableColumns
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -136,9 +137,17 @@ class MainActivity : AppCompatActivity() {
                     result.data?.clipData == null -> arrayOf(cameraUri)
                 else -> WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
             }
-            callback.onReceiveValue(uris)
             fileChooserCallback = null
             clearPendingCameraCapture(deleteFile = result.resultCode != RESULT_OK)
+            if (uris == null) {
+                callback.onReceiveValue(null)
+            } else {
+                // คัดลอกไฟล์ที่เลือกมาไว้ในแอปก่อน ให้หน้าเว็บได้ไฟล์ที่มีชื่อ/นามสกุลจริง ไม่ติดปัญหา URI ของตัวเลือกรูป
+                thread {
+                    val copied = uris.map { copyPickedToCache(it) }.toTypedArray()
+                    runOnUiThread { callback.onReceiveValue(copied) }
+                }
+            }
         }
 
     // ===== Overlay (ตัวละครลอยบนหน้าจอ/แอปอื่น) =====
@@ -171,6 +180,7 @@ class MainActivity : AppCompatActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         setContentView(R.layout.activity_main)
+        if (savedInstanceState == null) File(cacheDir, "picked").deleteRecursively()
 
         rootContainer = findViewById(R.id.root_container)
         webView = findViewById(R.id.webview)
@@ -520,15 +530,6 @@ class MainActivity : AppCompatActivity() {
             // ถ้าหน้าเว็บสั่งถ่ายรูป (capture) ให้เปิดกล้องก่อน
             if (params?.isCaptureEnabled == true) createCameraCaptureIntent()?.let { yield(it) }
             val anyImage = mimes.isEmpty() || mimes.all { it == "image/*" }
-            // 1) Photo Picker (Android 13+) — รูปอย่างเดียว ไม่เอาวิดีโอ
-            //    (svg/ico/tiff ไม่อยู่ในแกลเลอรี จึงข้ามไปใช้ตัวเลือกไฟล์แทน)
-            val notInGallery = types.any { it.contains("svg") || it.contains("ico") || it.contains("tif") }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notInGallery) {
-                yield(Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                    type = "image/*"
-                    if (multiple) putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
-                })
-            }
             // 2) ตัวเลือกไฟล์ของระบบ จำกัดเฉพาะรูป (เปิดได้ทุกเครื่อง ไม่พึ่งแอปแกลเลอรี)
             yield(Intent(Intent.ACTION_GET_CONTENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -540,6 +541,15 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             })
+            // 1) Photo Picker (Android 13+) — รูปอย่างเดียว ไม่เอาวิดีโอ
+            //    (svg/ico/tiff ไม่อยู่ในแกลเลอรี จึงข้ามไปใช้ตัวเลือกไฟล์แทน)
+            val notInGallery = types.any { it.contains("svg") || it.contains("ico") || it.contains("tif") }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notInGallery) {
+                yield(Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    if (multiple) putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+                })
+            }
             // 3) แกลเลอรีแบบเก่า
             yield(Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
                 type = "image/*"
@@ -777,7 +787,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Uri.decode(body).toByteArray()
                 }
-                saveBytes(bytes, pageName ?: "download_${System.currentTimeMillis()}", mime)
+                saveBytes(bytes, pageName ?: "", mime)
             }.onFailure {
                 Log.e(TAG, "data: save failed", it)
                 toast("บันทึกไม่สำเร็จ")
@@ -849,10 +859,10 @@ class MainActivity : AppCompatActivity() {
         val q = { t: String -> JSONObject.quote(t) }
         val js = """
             (function() {
-              var url = ${q(url)}, fm = ${q(mime ?: "application/octet-stream")}, nm = ${q(pageName ?: "")};
+              var url = ${q(url)}, fm = ${q(mime ?: "application/octet-stream")}, nm = (window.__dlNames && window.__dlNames[url]) || ${q(pageName ?: "")};
               function fail() { Android.endSave(-1, false); }
               function go(b) {
-                var id = Android.beginSave(nm || ('download_' + Date.now()), b.type || fm);
+                var id = Android.beginSave(nm, b.type || fm);
                 if (id < 0) { fail(); return; }
                 var CH = 786432, pos = 0;
                 (function next() {
@@ -939,7 +949,7 @@ class MainActivity : AppCompatActivity() {
     /** ทำชื่อไฟล์ให้ปลอดภัย + มีนามสกุลเสมอ + ชนิดไฟล์ตรงกับนามสกุล (ไม่งั้นบางเครื่องเปลี่ยนชื่อหรือหาไฟล์ไม่เจอ) */
     private fun finalFileName(raw: String, rawMime: String): Pair<String, String> {
         var n = raw.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().trimStart('.')
-        if (n.isEmpty()) n = "download_${System.currentTimeMillis()}"
+        if (n.isEmpty()) n = "file_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         var mime = rawMime.lowercase(Locale.ROOT).substringBefore(';').trim().ifEmpty { "application/octet-stream" }
         val ext = n.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (ext.isNotEmpty() && ext.length <= 8) {
@@ -951,6 +961,32 @@ class MainActivity : AppCompatActivity() {
             n = "$n.$e"
         }
         return n to mime
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull()
+
+    /** คัดลอกไฟล์ที่ผู้ใช้เลือกเข้า cache/picked/<เลข>/<ชื่อเดิม> แล้วส่งเป็นไฟล์ธรรมดาให้ WebView (ล้มเหลวจะใช้ URI เดิม) */
+    private fun copyPickedToCache(uri: Uri): Uri {
+        if (uri.scheme == "file") return uri
+        return runCatching {
+            var name = (queryDisplayName(uri) ?: "").replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+            if (name.isEmpty()) name = "file_${System.currentTimeMillis()}"
+            if (!name.contains('.')) {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(contentResolver.getType(uri))?.let { name = "$name.$it" }
+            }
+            val dir = File(cacheDir, "picked/${System.nanoTime()}").apply { mkdirs() }
+            val f = File(dir, name)
+            val input = contentResolver.openInputStream(uri) ?: error("cannot open $uri")
+            input.use { i -> FileOutputStream(f).use { o -> i.copyTo(o) } }
+            Uri.fromFile(f)
+        }.getOrElse {
+            Log.w(TAG, "copyPickedToCache failed for $uri", it)
+            uri
+        }
     }
 
     private fun openExternalUrl(uri: Uri): Boolean {
@@ -1019,17 +1055,21 @@ class MainActivity : AppCompatActivity() {
         private const val DOWNLOAD_BRIDGE_JS = """
             (function(){
               if(window.__dlPatched)return; window.__dlPatched=true;
-              var blobs={}; window.__blobs=blobs; var q=window.__dlQ=[];
+              var blobs={}, names={}, q=[]; window.__blobs=blobs; window.__dlNames=names; window.__dlQ=q;
               var oc=URL.createObjectURL, orv=URL.revokeObjectURL;
               URL.createObjectURL=function(o){var u=oc.call(URL,o);try{if(o instanceof Blob)blobs[u]=o;}catch(e){}return u;};
-              URL.revokeObjectURL=function(u){setTimeout(function(){try{orv.call(URL,u);}catch(e){}delete blobs[u];},60000);};
+              URL.revokeObjectURL=function(u){setTimeout(function(){try{orv.call(URL,u);}catch(e){}delete blobs[u];delete names[u];},60000);};
               function note(a){try{
                 if(!a||!a.hasAttribute||!a.hasAttribute('download'))return;
-                var n=a.getAttribute('download')||'',l=q[q.length-1];
+                var n=a.getAttribute('download')||'';
+                if(n&&a.href&&a.href.indexOf('blob:')===0)names[a.href]=n;
+                var l=q[q.length-1];
                 if(l&&l.n===n&&Date.now()-l.t<80)return;
                 q.push({n:n,t:Date.now()});}catch(e){}}
               var ac=HTMLAnchorElement.prototype.click;
               HTMLAnchorElement.prototype.click=function(){note(this);return ac.apply(this,arguments);};
+              var ad=EventTarget.prototype.dispatchEvent;
+              HTMLAnchorElement.prototype.dispatchEvent=function(e){if(e&&e.type==='click')note(this);return ad.call(this,e);};
               document.addEventListener('click',function(e){
                 var a=e.target&&e.target.closest?e.target.closest('a[download]'):null;if(a)note(a);},true);
             })();
