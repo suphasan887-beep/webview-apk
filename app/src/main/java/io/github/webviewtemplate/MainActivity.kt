@@ -2,7 +2,14 @@ package io.github.webviewtemplate
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.DownloadManager
+import android.media.MediaScannerConnection
+import android.os.Message
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -150,6 +157,11 @@ class MainActivity : AppCompatActivity() {
     // Android 13+: ต้องขอสิทธิ์แจ้งเตือน เพราะ foreground service ต้องแสดงการแจ้งเตือน
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // Android 9 ลงไป: ต้องขอสิทธิ์เขียนไฟล์ก่อนจึงจะบันทึกลง Downloads ได้
+    private val storagePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            toast(if (granted) "อนุญาตแล้ว กรุณากดบันทึก/ดาวน์โหลดอีกครั้ง" else "ต้องอนุญาตการเข้าถึงที่เก็บข้อมูลจึงจะบันทึกไฟล์ได้")
+        }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -183,6 +195,10 @@ class MainActivity : AppCompatActivity() {
         webView.settings.domStorageEnabled = true
         webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        webView.settings.allowFileAccess = true
+        webView.settings.allowContentAccess = true
+        webView.settings.javaScriptCanOpenWindowsAutomatically = true
+        webView.settings.setSupportMultipleWindows(true)
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -206,6 +222,38 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 return super.onConsoleMessage(consoleMessage)
+            }
+
+            // ลิงก์ target=_blank / window.open เดิมไม่ทำอะไรเลย ตอนนี้ส่งต่อให้ดาวน์โหลดหรือเปิดในหน้าเดิม
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val popup = WebView(this@MainActivity)
+                popup.settings.javaScriptEnabled = true
+                popup.settings.domStorageEnabled = true
+                popup.setDownloadListener { url, ua, cd, mime, _ ->
+                    handleDownload(url, ua, cd, mime)
+                    popup.post { popup.destroy() }
+                }
+                popup.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                        val u = r.url.toString()
+                        when {
+                            u.startsWith("blob:") || u.startsWith("data:") -> handleDownload(u, null, null, null)
+                            u.startsWith("http://") || u.startsWith("https://") -> webView.loadUrl(u)
+                            else -> openExternalUrl(r.url)
+                        }
+                        popup.post { popup.destroy() }
+                        return true
+                    }
+                }
+                transport.webView = popup
+                resultMsg?.sendToTarget()
+                return true
             }
 
             override fun onPermissionRequest(request: PermissionRequest?) {
@@ -301,17 +349,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                injectDownloadBridge(view)
+            }
+
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 syncTopInsetColorWithPage(view)
                 injectClipboardBridge(view)
+                injectDownloadBridge(view)
             }
 
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean {
-                return false
+                return when (request.url.scheme?.lowercase(Locale.ROOT)) {
+                    null, "http", "https", "file", "about", "javascript", "data", "blob", "content" -> false
+                    else -> openExternalUrl(request.url) // tel: mailto: geo: ฯลฯ
+                }
             }
         }
 
@@ -342,6 +399,8 @@ class MainActivity : AppCompatActivity() {
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
         clearPendingCameraCapture(deleteFile = true)
+        saves.values.forEach { runCatching { it.out.close() }; it.file.delete() }
+        saves.clear()
         webView.destroy()
         super.onDestroy()
     }
@@ -458,6 +517,8 @@ class MainActivity : AppCompatActivity() {
 
         if (imagesOnly) {
             val mimes = types.mapNotNull { mimeOf(it) }.distinct()
+            // ถ้าหน้าเว็บสั่งถ่ายรูป (capture) ให้เปิดกล้องก่อน
+            if (params?.isCaptureEnabled == true) createCameraCaptureIntent()?.let { yield(it) }
             val anyImage = mimes.isEmpty() || mimes.all { it == "image/*" }
             // 1) Photo Picker (Android 13+) — รูปอย่างเดียว ไม่เอาวิดีโอ
             //    (svg/ico/tiff ไม่อยู่ในแกลเลอรี จึงข้ามไปใช้ตัวเลือกไฟล์แทน)
@@ -485,9 +546,12 @@ class MainActivity : AppCompatActivity() {
                 if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             })
         } else {
-            val baseIntent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+            // ไม่จำกัดชนิดไฟล์ เพราะ params.createIntent() จะกรองตามนามสกุลที่ระบบรู้จัก
+            // ทำให้ไฟล์บางชนิด (เช่น .glb .fbx .vrm .zip) กดเลือกไม่ได้
+            val baseIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
+                if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
             val supportsImage = types.isEmpty() || types.any { it == "*/*" || isImageType(it) }
             val extraIntents = mutableListOf<Intent>()
@@ -624,7 +688,45 @@ class MainActivity : AppCompatActivity() {
         fun saveBase64(base64: String, mime: String, baseName: String) {
             runCatching {
                 saveBytes(Base64.decode(base64, Base64.DEFAULT), baseName, mime)
-            }.onFailure { toast("บันทึกไม่สำเร็จ") }
+            }.onFailure {
+                Log.e(TAG, "saveBase64 failed", it)
+                toast("บันทึกไม่สำเร็จ")
+            }
+        }
+
+        // ไฟล์ใหญ่: หน้าเว็บส่งมาทีละชิ้น (beginSave -> appendSave... -> endSave)
+        @JavascriptInterface
+        fun beginSave(name: String, mime: String): Int = runCatching {
+            val id = saveSeq.incrementAndGet()
+            val f = File(cacheDir, "save_$id.tmp")
+            saves[id] = TempSave(f, FileOutputStream(f), name, mime)
+            id
+        }.getOrDefault(-1)
+
+        @JavascriptInterface
+        fun appendSave(id: Int, base64: String): Boolean = runCatching {
+            saves[id]!!.out.write(Base64.decode(base64, Base64.DEFAULT))
+            true
+        }.getOrElse {
+            Log.e(TAG, "appendSave failed", it)
+            saves.remove(id)?.let { s -> runCatching { s.out.close() }; s.file.delete() }
+            toast("บันทึกไม่สำเร็จ")
+            false
+        }
+
+        @JavascriptInterface
+        fun endSave(id: Int, ok: Boolean) {
+            val s = saves.remove(id)
+            if (s == null) {
+                if (!ok) toast("บันทึกไม่สำเร็จ")
+                return
+            }
+            runCatching { s.out.close() }
+            try {
+                if (ok) publishFile(s.file, s.name, s.mime) else toast("บันทึกไม่สำเร็จ")
+            } finally {
+                s.file.delete()
+            }
         }
     }
 
@@ -632,60 +734,147 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
     }
 
+    // ===== ดาวน์โหลด / บันทึกไฟล์ =====
+    private class TempSave(val file: File, val out: FileOutputStream, val name: String, val mime: String)
+    private val saves = ConcurrentHashMap<Int, TempSave>()
+    private val saveSeq = AtomicInteger()
+
     private fun handleDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
-        when {
-            url.startsWith("blob:") -> saveBlob(url, mimeType)
-            url.startsWith("data:") -> runCatching {
+        if (!ensureStoragePermission()) return
+        // ชื่อไฟล์จาก <a download="..."> ที่สคริปต์ในหน้าจดไว้ (WebView ไม่ส่งชื่อนี้มาให้เอง)
+        runOnUiThread {
+            webView.evaluateJavascript(PAGE_DL_NAME_JS) { raw ->
+                val pageName = decodeJsonString(raw)?.takeIf { it.isNotBlank() }
+                when {
+                    url.startsWith("blob:") -> saveBlob(url, mimeType, pageName)
+                    url.startsWith("data:") -> saveDataUrl(url, pageName)
+                    url.startsWith("http://") || url.startsWith("https://") ->
+                        downloadHttp(url, userAgent, contentDisposition, mimeType, pageName)
+                    else -> toast("ไม่รองรับลิงก์ชนิดนี้")
+                }
+            }
+        }
+    }
+
+    /** Android 9 ลงไปต้องมีสิทธิ์ WRITE_EXTERNAL_STORAGE; Android 10+ ไม่ต้อง */
+    private fun ensureStoragePermission(): Boolean {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) return true
+        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) return true
+        runOnUiThread { storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+        return false
+    }
+
+    private fun saveDataUrl(url: String, pageName: String?) {
+        thread {
+            runCatching {
                 val comma = url.indexOf(',')
+                require(comma > 5)
                 val header = url.substring(5, comma)
                 val mime = header.substringBefore(';').ifEmpty { "application/octet-stream" }
                 val body = url.substring(comma + 1)
                 val bytes = if (header.contains(";base64")) {
-                    Base64.decode(body, Base64.DEFAULT)
+                    Base64.decode(if (body.contains('%')) Uri.decode(body) else body, Base64.DEFAULT)
                 } else {
                     Uri.decode(body).toByteArray()
                 }
-                saveBytes(bytes, "download_${System.currentTimeMillis()}", mime)
-            }.onFailure { toast("บันทึกไม่สำเร็จ") }
-            else -> enqueueDownload(url, userAgent, contentDisposition, mimeType)
-        }
-    }
-
-    private fun enqueueDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
-        runCatching {
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                if (!mimeType.isNullOrEmpty()) setMimeType(mimeType)
-                if (!userAgent.isNullOrEmpty()) addRequestHeader("User-Agent", userAgent)
-                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                saveBytes(bytes, pageName ?: "download_${System.currentTimeMillis()}", mime)
+            }.onFailure {
+                Log.e(TAG, "data: save failed", it)
+                toast("บันทึกไม่สำเร็จ")
             }
-            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-            toast("กำลังดาวน์โหลด $fileName")
-        }.onFailure {
-            Log.e(TAG, "Download failed", it)
-            toast("ดาวน์โหลดไม่สำเร็จ")
         }
     }
 
-    /** blob: URLs only exist inside the page, so ask the page to hand the bytes to Android.saveBase64. */
-    private fun saveBlob(url: String, mime: String?) {
-        val quotedUrl = org.json.JSONObject.quote(url)
-        val quotedMime = org.json.JSONObject.quote(mime ?: "application/octet-stream")
+    /**
+     * ดาวน์โหลด http(s) เอง (แทน DownloadManager) เพื่อให้ได้ไฟล์จริงลง Downloads เสมอ
+     * ส่งคุกกี้ + User-Agent + Referer ตามหน้าเว็บ และตามการ redirect เอง
+     */
+    private fun downloadHttp(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?, pageName: String?) {
+        val referer = webView.url
+        toast("กำลังดาวน์โหลด…")
+        thread {
+            var tmp: File? = null
+            try {
+                var current = url
+                var conn: HttpURLConnection? = null
+                for (i in 0..5) {
+                    val c = URL(current).openConnection() as HttpURLConnection
+                    c.instanceFollowRedirects = false
+                    c.connectTimeout = 20000
+                    c.readTimeout = 60000
+                    if (!userAgent.isNullOrEmpty()) c.setRequestProperty("User-Agent", userAgent)
+                    CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
+                    if (!referer.isNullOrEmpty()) c.setRequestProperty("Referer", referer)
+                    c.setRequestProperty("Accept", "*/*")
+                    val code = c.responseCode
+                    if (code in 300..399) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc == null) error("redirect without Location")
+                        current = URL(URL(current), loc).toString()
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        c.disconnect()
+                        error("HTTP $code")
+                    }
+                    conn = c
+                    break
+                }
+                val c = conn ?: error("too many redirects")
+                val ctype = c.contentType?.substringBefore(';')?.trim()
+                val mime = ctype?.takeIf { it.isNotEmpty() && it != "application/octet-stream" }
+                    ?: mimeType ?: "application/octet-stream"
+                val disposition = c.getHeaderField("Content-Disposition") ?: contentDisposition
+                val name = pageName ?: URLUtil.guessFileName(current, disposition, mime)
+                val f = File(cacheDir, "dl_${System.nanoTime()}.tmp")
+                tmp = f
+                c.inputStream.use { input -> FileOutputStream(f).use { out -> input.copyTo(out) } }
+                c.disconnect()
+                publishFile(f, name, mime)
+            } catch (e: Exception) {
+                Log.e(TAG, "Download failed", e)
+                toast("ดาวน์โหลดไม่สำเร็จ")
+            } finally {
+                tmp?.delete()
+            }
+        }
+    }
+
+    /**
+     * blob: อยู่ได้เฉพาะในหน้าเว็บ จึงให้หน้าเว็บส่งข้อมูลมาทีละ ~768KB
+     * ใช้ blob ที่หน้าจำไว้ (window.__blobs) ก่อน เพราะหลายหน้าเรียก revokeObjectURL ทันทีหลังกดดาวน์โหลด
+     */
+    private fun saveBlob(url: String, mime: String?, pageName: String?) {
+        val q = { t: String -> JSONObject.quote(t) }
         val js = """
             (function() {
+              var url = ${q(url)}, fm = ${q(mime ?: "application/octet-stream")}, nm = ${q(pageName ?: "")};
+              function fail() { Android.endSave(-1, false); }
+              function go(b) {
+                var id = Android.beginSave(nm || ('download_' + Date.now()), b.type || fm);
+                if (id < 0) { fail(); return; }
+                var CH = 786432, pos = 0;
+                (function next() {
+                  if (pos >= b.size) { Android.endSave(id, true); return; }
+                  var r = new FileReader();
+                  r.onload = function() {
+                    var d = r.result;
+                    if (!Android.appendSave(id, d.substring(d.indexOf(',') + 1))) return;
+                    pos += CH;
+                    next();
+                  };
+                  r.onerror = function() { Android.endSave(id, false); };
+                  r.readAsDataURL(b.slice(pos, pos + CH));
+                })();
+              }
+              var kept = window.__blobs && window.__blobs[url];
+              if (kept) { go(kept); return; }
               var x = new XMLHttpRequest();
-              x.open('GET', $quotedUrl, true);
+              x.open('GET', url, true);
               x.responseType = 'blob';
-              x.onload = function() {
-                var r = new FileReader();
-                r.onloadend = function() {
-                  var d = r.result;
-                  Android.saveBase64(d.substring(d.indexOf(',') + 1), x.response.type || $quotedMime, 'download_' + Date.now());
-                };
-                r.readAsDataURL(x.response);
-              };
+              x.onload = function() { go(x.response); };
+              x.onerror = fail;
               x.send();
             })();
         """.trimIndent()
@@ -693,23 +882,86 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveBytes(bytes: ByteArray, baseName: String, mime: String) {
-        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
-        val name = if (ext != null && !baseName.endsWith(".$ext")) "$baseName.$ext" else baseName
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-            }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: error("insert failed")
-            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-        } else {
-            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            dir.mkdirs()
-            File(dir, name).writeBytes(bytes)
+        val f = File(cacheDir, "sv_${System.nanoTime()}.tmp")
+        try {
+            f.writeBytes(bytes)
+            publishFile(f, baseName, mime)
+        } finally {
+            f.delete()
         }
-        toast("บันทึกไฟล์แล้วในโฟลเดอร์ Downloads")
+    }
+
+    /** คัดลอกไฟล์ชั่วคราวเข้าโฟลเดอร์ Downloads จริง ๆ แล้วค่อยแจ้งว่าบันทึกแล้ว (ล้มเหลวจะแจ้งตามจริง) */
+    private fun publishFile(file: File, rawName: String, rawMime: String) {
+        if (!ensureStoragePermission()) return
+        runCatching {
+            val (name, mime) = finalFileName(rawName, rawMime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("insert failed")
+                try {
+                    val out = resolver.openOutputStream(uri) ?: error("openOutputStream null")
+                    out.use { o -> file.inputStream().use { it.copyTo(o) } }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+            } else {
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                var target = File(dir, name)
+                var n = 1
+                while (target.exists()) {
+                    val dot = name.lastIndexOf('.')
+                    target = File(dir, if (dot > 0) name.substring(0, dot) + " ($n)" + name.substring(dot) else "$name ($n)")
+                    n++
+                }
+                file.copyTo(target)
+                MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), arrayOf(mime), null)
+            }
+            toast("บันทึกแล้ว: $name (โฟลเดอร์ Downloads)")
+        }.onFailure {
+            Log.e(TAG, "publishFile failed", it)
+            toast("บันทึกไม่สำเร็จ")
+        }
+    }
+
+    /** ทำชื่อไฟล์ให้ปลอดภัย + มีนามสกุลเสมอ + ชนิดไฟล์ตรงกับนามสกุล (ไม่งั้นบางเครื่องเปลี่ยนชื่อหรือหาไฟล์ไม่เจอ) */
+    private fun finalFileName(raw: String, rawMime: String): Pair<String, String> {
+        var n = raw.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().trimStart('.')
+        if (n.isEmpty()) n = "download_${System.currentTimeMillis()}"
+        var mime = rawMime.lowercase(Locale.ROOT).substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+        val ext = n.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext.isNotEmpty() && ext.length <= 8) {
+            (EXTRA_MIME[ext] ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext))?.let { mime = it }
+        } else {
+            val e = EXTRA_MIME.entries.firstOrNull { it.value == mime }?.key
+                ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                ?: "bin"
+            n = "$n.$e"
+        }
+        return n to mime
+    }
+
+    private fun openExternalUrl(uri: Uri): Boolean {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+            .onFailure { toast("เปิดลิงก์นี้ไม่ได้") }
+        return true
+    }
+
+    /** ฝังสคริปต์ให้หน้าเว็บ: จำ blob ไว้ไม่ให้ถูกลบก่อนบันทึก และจดชื่อไฟล์จาก a[download] */
+    private fun injectDownloadBridge(view: WebView) {
+        view.evaluateJavascript(DOWNLOAD_BRIDGE_JS, null)
     }
 
     /** WebView often blocks navigator.clipboard; route it to the native clipboard instead. */
@@ -753,6 +1005,35 @@ class MainActivity : AppCompatActivity() {
             "heic", "heif", "avif", "svg", "tif", "tiff", "ico"
         )
         private const val HOME_URL = BuildConfig.HOME_URL
+        private val EXTRA_MIME = mapOf(
+            "glb" to "model/gltf-binary",
+            "gltf" to "model/gltf+json",
+            "vrm" to "model/gltf-binary",
+            "fbx" to "application/octet-stream"
+        )
+        private const val PAGE_DL_NAME_JS = """
+            (function(){var q=window.__dlQ||[];var now=Date.now();
+              while(q.length&&now-q[0].t>15000)q.shift();
+              var d=q.shift();return d?(d.n||''):'';})();
+        """
+        private const val DOWNLOAD_BRIDGE_JS = """
+            (function(){
+              if(window.__dlPatched)return; window.__dlPatched=true;
+              var blobs={}; window.__blobs=blobs; var q=window.__dlQ=[];
+              var oc=URL.createObjectURL, orv=URL.revokeObjectURL;
+              URL.createObjectURL=function(o){var u=oc.call(URL,o);try{if(o instanceof Blob)blobs[u]=o;}catch(e){}return u;};
+              URL.revokeObjectURL=function(u){setTimeout(function(){try{orv.call(URL,u);}catch(e){}delete blobs[u];},60000);};
+              function note(a){try{
+                if(!a||!a.hasAttribute||!a.hasAttribute('download'))return;
+                var n=a.getAttribute('download')||'',l=q[q.length-1];
+                if(l&&l.n===n&&Date.now()-l.t<80)return;
+                q.push({n:n,t:Date.now()});}catch(e){}}
+              var ac=HTMLAnchorElement.prototype.click;
+              HTMLAnchorElement.prototype.click=function(){note(this);return ac.apply(this,arguments);};
+              document.addEventListener('click',function(e){
+                var a=e.target&&e.target.closest?e.target.closest('a[download]'):null;if(a)note(a);},true);
+            })();
+        """
         private const val PAGE_BACKGROUND_JS = """
             (() => {
               const htmlColor = window.getComputedStyle(document.documentElement).backgroundColor;
