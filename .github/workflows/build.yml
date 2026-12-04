@@ -16,7 +16,7 @@ on:
       app_url:
         description: 'URL to load in the WebView on launch'
         required: true
-        default: 'https://suphasan887-beep.github.io/index.html/'
+        default: 'https://eroomaji-gif.github.io/index.html'
       app_package:
         description: 'Application ID (e.g. com.frodfreefireed.web)'
         required: true
@@ -28,7 +28,7 @@ on:
       app_icon_url:
         description: 'App icon URL or repository-relative path (optional)'
         required: false
-        default: 'https://i.ibb.co/hPQ2WSQ/15363.jpg'
+        default: 'https://i.ibb.co/Rpvx8jmf/16763.png'
       build_type:
         description: 'Build type — release requires KEYSTORE_* secrets for signing'
         required: true
