@@ -24,7 +24,7 @@ on:
       app_name:
         description: 'App display name (shown on home screen)'
         required: true
-        default: 'My Web App'
+        default: 'Characby'
       app_icon_url:
         description: 'App icon URL or repository-relative path (optional)'
         required: false
