@@ -254,6 +254,7 @@ class MainActivity : AppCompatActivity() {
                         val u = r.url.toString()
                         when {
                             u.startsWith("blob:") || u.startsWith("data:") -> handleDownload(u, null, null, null)
+                            isOAuthUrl(r.url) -> openExternalUrl(r.url) // ล็อกอิน Google/Supabase เปิดนอกแอป
                             u.startsWith("http://") || u.startsWith("https://") -> webView.loadUrl(u)
                             else -> openExternalUrl(r.url)
                         }
@@ -375,6 +376,7 @@ class MainActivity : AppCompatActivity() {
                 view: WebView,
                 request: WebResourceRequest
             ): Boolean {
+                if (isOAuthUrl(request.url)) return openExternalUrl(request.url) // ล็อกอิน Google/Supabase เปิดนอกแอป
                 return when (request.url.scheme?.lowercase(Locale.ROOT)) {
                     null, "http", "https", "file", "about", "javascript", "data", "blob", "content" -> false
                     else -> openExternalUrl(request.url) // tel: mailto: geo: ฯลฯ
@@ -382,7 +384,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView.loadUrl(HOME_URL)
+        // เปิดจากลิงก์ lobbygame://auth (กลับมาจากล็อกอิน Google ในเบราว์เซอร์) ให้ส่ง code เข้าหน้าเกม
+        webView.loadUrl((if (savedInstanceState == null) authReturnUrl(intent) else null) ?: HOME_URL)
         // A recreated activity may already have a request in flight; its result is redelivered.
         if (savedInstanceState == null) {
             requestLocalNetworkPermissionIfNeeded()
@@ -413,6 +416,31 @@ class MainActivity : AppCompatActivity() {
         saves.clear()
         webView.destroy()
         super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        authReturnUrl(intent)?.let { webView.loadUrl(it) }
+    }
+
+    /** ลิงก์ที่ Supabase ส่งกลับมา เช่น lobbygame://auth?code=... → โหลดหน้าเกมพร้อม code (ตัว verifier เก็บอยู่ใน WebView อยู่แล้ว) */
+    private fun authReturnUrl(i: Intent?): String? {
+        val d = i?.data ?: return null
+        if (d.scheme != AUTH_SCHEME) return null
+        val b = Uri.parse(HOME_URL).buildUpon()
+        d.getQueryParameter("code")?.let { b.appendQueryParameter("code", it) }
+        (d.getQueryParameter("error_description") ?: d.getQueryParameter("error"))
+            ?.let { b.appendQueryParameter("error_description", it) }
+        return b.build().toString()
+    }
+
+    /** หน้าล็อกอินของ Google หรือ Supabase OAuth ต้องเปิดนอกแอป (Google ไม่ให้ล็อกอินใน WebView) */
+    private fun isOAuthUrl(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        return host == "accounts.google.com" || uri.path?.startsWith("/auth/v1/authorize") == true
     }
 
     override fun onResume() {
@@ -681,6 +709,11 @@ class MainActivity : AppCompatActivity() {
                 cm.setPrimaryClip(ClipData.newPlainText("text", text))
                 Toast.makeText(this@MainActivity, "คัดลอกแล้ว", Toast.LENGTH_SHORT).show()
             }
+        }
+
+        @JavascriptInterface
+        fun openExternal(url: String) {
+            runOnUiThread { openExternalUrl(Uri.parse(url)) }
         }
 
         @JavascriptInterface
@@ -1036,6 +1069,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "WebViewTemplate"
+        private const val AUTH_SCHEME = "lobbygame"
         private val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp",
             "heic", "heif", "avif", "svg", "tif", "tiff", "ico"
