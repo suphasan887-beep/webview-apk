@@ -25,6 +25,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.util.Log
+import android.view.WindowManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -180,6 +181,14 @@ class MainActivity : AppCompatActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         setContentView(R.layout.activity_main)
+        // เต็มจอ: ซ่อนแถบสถานะ/แถบนำทาง (ปัดจากขอบจอเพื่อเรียกชั่วคราว) และให้เนื้อหาขยายเข้าไปใต้รอยบากกล้อง
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        enterImmersive()
         if (savedInstanceState == null) File(cacheDir, "picked").deleteRecursively()
 
         rootContainer = findViewById(R.id.root_container)
@@ -404,6 +413,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         )
+    }
+
+    private fun enterImmersive() {
+        val c = WindowInsetsControllerCompat(window, window.decorView)
+        c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        c.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersive()
     }
 
     override fun onDestroy() {
